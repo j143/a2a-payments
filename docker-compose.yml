@@ -1,0 +1,151 @@
+version: '3.9'
+
+services:
+  # Core services
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: a2a_noc
+      POSTGRES_USER: noc_user
+      POSTGRES_PASSWORD: noc_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U noc_user -d a2a_noc"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Backend API server
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://noc_user:noc_password@postgres:5432/a2a_noc
+      REDIS_URL: redis://redis:6379
+      ORCHESTRATOR_URL: http://orchestrator:8001
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    volumes:
+      - ./backend:/app
+
+  # A2A Orchestrator agent
+  orchestrator:
+    build:
+      context: ./orchestrator
+      dockerfile: Dockerfile
+    ports:
+      - "8001:8001"
+    environment:
+      METRICS_AGENT_URL: http://metrics-agent:8002
+      LOGS_AGENT_URL: http://logs-agent:8003
+      TOPOLOGY_AGENT_URL: http://topology-agent:8004
+      RUNBOOK_AGENT_URL: http://runbook-agent:8005
+      BACKEND_URL: http://backend:8000
+    depends_on:
+      - backend
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8001 --reload
+    volumes:
+      - ./orchestrator:/app
+
+  # Specialist agents
+  metrics-agent:
+    build:
+      context: ./agents/metrics-agent
+      dockerfile: Dockerfile
+    ports:
+      - "8002:8002"
+    environment:
+      PROMETHEUS_URL: http://prometheus:9090
+    depends_on:
+      - prometheus
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8002 --reload
+    volumes:
+      - ./agents/metrics-agent:/app
+
+  logs-agent:
+    build:
+      context: ./agents/logs-agent
+      dockerfile: Dockerfile
+    ports:
+      - "8003:8003"
+    environment:
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+    depends_on:
+      - elasticsearch
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8003 --reload
+    volumes:
+      - ./agents/logs-agent:/app
+
+  topology-agent:
+    build:
+      context: ./agents/topology-agent
+      dockerfile: Dockerfile
+    ports:
+      - "8004:8004"
+    environment:
+      KUBECONFIG: /app/.kube/config
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8004 --reload
+    volumes:
+      - ./agents/topology-agent:/app
+      - ~/.kube/config:/app/.kube/config:ro
+
+  runbook-agent:
+    build:
+      context: ./agents/runbook-agent
+      dockerfile: Dockerfile
+    ports:
+      - "8005:8005"
+    environment:
+      RUNBOOKS_GIT_URL: https://github.com/example/runbooks
+      RUNBOOKS_PATH: /app/runbooks
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8005 --reload
+    volumes:
+      - ./agents/runbook-agent:/app
+
+  # External data sources (mock/development)
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.10.0
+    environment:
+      - discovery.type=single-node
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      - xpack.security.enabled=false
+    ports:
+      - "9200:9200"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+
+volumes:
+  postgres_data:
+  prometheus_data:
+  elasticsearch_data:
